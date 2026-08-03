@@ -31,14 +31,20 @@ module.exports = async function (context, req) {
             return;
         }
 
+        // Caso deseje enviar para mais de um Gmail padrão, passe um array ou lista separada por vírgula:
+        const emailsPadrao = [
+            "andre.fernandes.us.br@gmail.com",
+            "adrianofernandes2@gmail.com" // Adicione outros e-mails aqui se quiser
+        ];
+
         for (const alerta of pendentes) {
             const mailOptions = {
-                // Remetente (Pode ser o seu email do Azure/SMTP)
                 from: process.env.EMAIL_USER, 
                 
-                // Destinatário Principal (ex: vindo do banco ou um email fixo)
-                to: alerta.email_destinatario || "andre.fernandes.us.br@gmail.com"               
-                // Cópia (Você em CC)
+                // Se o alerta no banco não tiver destinatário, envia para a lista padrão
+                to: alerta.email_destinatario || process.env.DESTINATARIOS_GMAIL || emailsPadrao,
+                
+                // Envia uma cópia para o seu e-mail do remetente
                 cc: process.env.EMAIL_USER, 
 
                 subject: `🚨 Oferta encontrada: ${alerta.produto_nome}`,
