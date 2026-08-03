@@ -5,14 +5,14 @@ module.exports = async function (context, req) {
     let client = new MongoClient(process.env["MONGODB_URI"]);
     
     context.log("DEBUG CONFIGURAÇÃO:", {
-    user: process.env.EMAIL_USER ? "DEFINIDO" : "VAZIO",
-    pass: process.env.EMAIL_PASS ? "DEFINIDO" : "VAZIO"
-});
-    // Configuração do Nodemailer usando as variáveis de ambiente do Azure
+        user: process.env.EMAIL_USER ? "DEFINIDO" : "VAZIO",
+        pass: process.env.EMAIL_PASS ? "DEFINIDO" : "VAZIO"
+    });
+
     const transporter = nodemailer.createTransport({
         host: process.env.EMAIL_HOST,
         port: process.env.EMAIL_PORT,
-        secure: true, // true para 465, false para outras portas
+        secure: true, // true para porta 465, false para 587 com TLS
         auth: {
             user: process.env.EMAIL_USER,
             pass: process.env.EMAIL_PASS
@@ -24,7 +24,6 @@ module.exports = async function (context, req) {
         const db = client.db('app_compras');
         const alertasCol = db.collection('alertas_preco');
 
-        // Busca alertas pendentes
         const pendentes = await alertasCol.find({ status_notificacao: "pendente" }).toArray();
 
         if (pendentes.length === 0) {
@@ -34,8 +33,14 @@ module.exports = async function (context, req) {
 
         for (const alerta of pendentes) {
             const mailOptions = {
-                from: process.env.EMAIL_USER,
-                to: process.env.EMAIL_USER, // Para você mesmo
+                // Remetente (Pode ser o seu email do Azure/SMTP)
+                from: process.env.EMAIL_USER, 
+                
+                // Destinatário Principal (ex: vindo do banco ou um email fixo)
+                to: alerta.email_destinatario || "andre.fernandes.us.br@gmail.com"               
+                // Cópia (Você em CC)
+                cc: process.env.EMAIL_USER, 
+
                 subject: `🚨 Oferta encontrada: ${alerta.produto_nome}`,
                 html: `
                     <h2>O produto está barato!</h2>
@@ -50,7 +55,6 @@ module.exports = async function (context, req) {
 
             await transporter.sendMail(mailOptions);
             
-            // Marca como enviado
             await alertasCol.updateOne(
                 { _id: alerta._id },
                 { $set: { status_notificacao: "enviado" } }
