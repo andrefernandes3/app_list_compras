@@ -34,7 +34,7 @@ module.exports = async function (context, req) {
         // Caso deseje enviar para mais de um Gmail padrão, passe um array ou lista separada por vírgula:
         const emailsPadrao = [
             "andre.fernandes.us.br@gmail.com",
-            "adrianofernandes2@gmail.com" // Adicione outros e-mails aqui se quiser
+            "caf@saojudas.br" // Adicione outros e-mails aqui se quiser
         ];
 
         for (const alerta of pendentes) {
