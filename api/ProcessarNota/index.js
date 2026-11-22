@@ -1,9 +1,21 @@
 const axios = require('axios');
+const https = require('https');
 const cheerio = require('cheerio');
 const { MongoClient } = require('mongodb');
 
 const uri = process.env["MONGODB_URI"];
-const client = new MongoClient(uri);
+// Configura opções resilientes para evitar sockets zumbis em ambientes Serverless
+const client = new MongoClient(uri, {
+    maxPoolSize: 5,
+    serverSelectionTimeoutMS: 5000,
+    socketTimeoutMS: 15000
+});
+
+// Agente HTTPS sem Keep-Alive para evitar ECONNRESET de firewalls governamentais (SEFAZ)
+const httpsAgent = new https.Agent({
+    keepAlive: false,
+    rejectUnauthorized: false // Evita falha caso a cadeia de certificado da SEFAZ esteja desatualizada
+});
 
 function limparTexto(texto) {
     if (!texto) return "";
@@ -14,9 +26,39 @@ function limparTexto(texto) {
         .trim();
 }
 
+// Função auxiliar com retry automático para baixar o HTML da SEFAZ
+async function baixarHtmlNota(url, tentativas = 3) {
+    const headersNavegador = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
+        'Connection': 'close'
+    };
+
+    for (let i = 1; i <= tentativas; i++) {
+        try {
+            const response = await axios.get(url, {
+                headers: headersNavegador,
+                httpsAgent: httpsAgent,
+                timeout: 15000
+            });
+            return response.data;
+        } catch (err) {
+            const isErroRede = err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT' || err.code === 'ECONNABORTED';
+            if (isErroRede && i < tentativas) {
+                await new Promise(resolve => setTimeout(resolve, 1000 * i)); // Aguarda 1s, 2s...
+                continue;
+            }
+            throw new Error(`Falha ao acessar SEFAZ (tentativa ${i}): ${err.message}`);
+        }
+    }
+}
+
 module.exports = async function (context, req) {
     const urlNota = req.body && req.body.url;
-    const apelidoManual = req.body && req.body.apelido; // Recebe o apelido do frontend
+    const apelidoManual = req.body && req.body.apelido;
 
     if (!urlNota) {
         context.res = { status: 400, body: "URL da nota não fornecida." };
@@ -24,39 +66,36 @@ module.exports = async function (context, req) {
     }
 
     try {
+        // 1. Baixa o HTML da SEFAZ com blindagem contra ECONNRESET
+        const data = await baixarHtmlNota(urlNota);
+        const $ = cheerio.load(data);
+
+        // 2. Conecta ao MongoDB
         await client.connect();
         const db = client.db('app_compras');
         const colecao = db.collection('historico_precos');
-
-        const { data } = await axios.get(urlNota, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-        const $ = cheerio.load(data);
 
         // --- IDENTIFICAÇÃO DO CNPJ ---
         const cnpjBruto = $('.text').text().match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
         const cnpj = cnpjBruto ? cnpjBruto[0] : "00.000.000/0000-00";
 
-       // --- LÓGICA DE APELIDO INTELIGENTE ---
+        // --- LÓGICA DE APELIDO INTELIGENTE ---
         let nomeFinal;
-        
-        // 1. Prioridade máxima: Apelido enviado agora pelo usuário
         if (apelidoManual) {
             nomeFinal = apelidoManual.toUpperCase();
         } else {
-            // 2. Busca no banco o apelido usado anteriormente para este CNPJ
-            // Procuramos a nota mais recente que NÃO tenha "LTDA" ou "S/A" no nome
             const ultimaNotaComApelido = await colecao.findOne(
-                { 
-                    cnpj: cnpj, 
-                    estabelecimento: { $not: /LTDA|S\.A|S\/A|DISTRIBUIDORA/i } 
+                {
+                    cnpj: cnpj,
+                    estabelecimento: { $not: /LTDA|S\.A|S\/A|DISTRIBUIDORA/i }
                 },
-                { sort: { criado_em: -1 } } // Pega a mais recente
+                { sort: { criado_em: -1 } }
             );
 
             if (ultimaNotaComApelido) {
                 nomeFinal = ultimaNotaComApelido.estabelecimento;
                 context.log(`Apelido encontrado para CNPJ ${cnpj}: ${nomeFinal}`);
             } else {
-                // 3. Se não achar nada, usa o nome bruto da SEFAZ
                 nomeFinal = $('.txtTopo').first().text().trim() || "Estabelecimento Desconhecido";
             }
         }
@@ -94,7 +133,7 @@ module.exports = async function (context, req) {
             }
         }
 
-        let valorTotalNota = parseFloat($('.totalNFe').text().replace(',', '.')) || 
+        let valorTotalNota = parseFloat($('.totalNFe').text().replace(',', '.')) ||
                              parseFloat($('.txtMax').text().replace(',', '.')) || 0;
         if (valorTotalNota === 0) valorTotalNota = itens.reduce((acc, item) => acc + item.preco_total, 0);
 
@@ -108,7 +147,7 @@ module.exports = async function (context, req) {
             atualizado_em: new Date()
         };
 
-        const resultado = await colecao.updateOne(
+        await colecao.updateOne(
             { url_original: urlNota },
             { $set: documento, $setOnInsert: { criado_em: new Date() } },
             { upsert: true }
@@ -126,6 +165,7 @@ module.exports = async function (context, req) {
         };
 
     } catch (error) {
+        context.log.error("Erro em ProcessarNota:", error);
         context.res = { status: 500, body: "Erro interno: " + error.message };
     }
 };
