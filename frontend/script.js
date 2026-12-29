@@ -900,26 +900,63 @@ async function iniciarScannerEAN(botaoClicado) {
 // ============================================================================
 async function processarUrlManual() {
     const urlInput = document.getElementById('url-input');
-    const url = urlInput.value.trim();
-    if (!url) return;
+    const htmlInput = document.getElementById('html-input');
+    const url = urlInput ? urlInput.value.trim() : '';
+    const html = htmlInput ? htmlInput.value.trim() : '';
+
+    if (!url && !html) return;
+
     const statusDiv = document.getElementById('status');
-    statusDiv.classList.remove('hidden'); statusDiv.innerText = "📡 Analisando nota...";
+    statusDiv.classList.remove('hidden');
+    statusDiv.innerText = html ? "📄 Analisando HTML da nota..." : "📡 Analisando nota...";
+
+    // Se houver HTML colado, envia ele (o backend pula a chamada na SEFAZ)
+    const basePayload = html ? { html, ...(url ? { url } : {}) } : { url };
+
     try {
-        let response = await fetch('/api/ProcessarNota', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, consulta: true }) });
+        let response = await fetch('/api/ProcessarNota', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...basePayload, consulta: true })
+        });
+
+        if (!response.ok) {
+            const erroTexto = await response.text();
+            statusDiv.innerText = `❌ ${erroTexto || 'Erro ao processar.'}`;
+            return;
+        }
+
         let resData = await response.json();
         let apelidoFinal = resData.estabelecimento;
+
         if (!resData.jaConhecido || /LTDA|S\.A|DISTRIBUIDORA/i.test(apelidoFinal)) {
             const novo = prompt(`Nome limpo para a loja (CNPJ: ${resData.cnpj}):`, apelidoFinal);
-            if (novo) apelidoFinal = novo.toUpperCase(); else return statusDiv.innerText = "Cancelado.";
+            if (novo) apelidoFinal = novo.toUpperCase();
+            else return statusDiv.innerText = "Cancelado.";
         }
+
         statusDiv.innerText = "💾 Salvando...";
-        response = await fetch('/api/ProcessarNota', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, apelido: apelidoFinal }) });
+        response = await fetch('/api/ProcessarNota', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...basePayload, apelido: apelidoFinal })
+        });
+
+        if (!response.ok) {
+            const erroTexto = await response.text();
+            statusDiv.innerText = `❌ ${erroTexto || 'Erro ao salvar.'}`;
+            return;
+        }
+
         resData = await response.json();
         statusDiv.innerText = `✅ Salvo: ${resData.estabelecimento}`;
-        urlInput.value = '';
+        if (urlInput) urlInput.value = '';
+        if (htmlInput) htmlInput.value = '';
         renderPreview(resData.dados);
         carregarLista();
-    } catch (err) { statusDiv.innerText = "❌ Erro ao processar."; }
+    } catch (err) {
+        statusDiv.innerText = `❌ Erro ao processar: ${err.message}`;
+    }
 }
 
 async function renderPreview(dados) {

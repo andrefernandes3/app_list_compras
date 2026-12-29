@@ -93,6 +93,16 @@
                     <h3 class="text-xs font-black text-gray-500 uppercase tracking-widest mb-3 text-center">🧾 Escanear Nota</h3>
                     <input type="text" id="url-input" placeholder="Cole a URL da nota aqui..."
                         class="w-full p-3 border border-gray-200 rounded-xl text-sm mb-3 focus:ring-2 focus:ring-blue-500 outline-none transition-shadow">
+
+                    <details class="mb-3 text-left">
+                        <summary class="text-[11px] font-bold text-gray-500 cursor-pointer hover:text-blue-600 select-none">
+                            SEFAZ bloqueou o Azure? Colar HTML da nota
+                        </summary>
+                        <textarea id="html-input" rows="4"
+                            placeholder="Com a nota aberta no navegador: Ctrl+U, Ctrl+A, Ctrl+C e cole aqui..."
+                            class="w-full mt-2 p-2.5 border border-gray-200 rounded-xl text-[11px] font-mono focus:ring-2 focus:ring-blue-500 outline-none resize-y"></textarea>
+                    </details>
+
                     <button onclick="processarUrlManual()"
                         class="w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-xl font-bold active:scale-95 transition-all shadow-md">
                         Processar Nota
