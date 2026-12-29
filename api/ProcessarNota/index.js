@@ -1,15 +1,25 @@
 const axios = require('axios');
 const https = require('https');
+const crypto = require('crypto');
 const cheerio = require('cheerio');
 const { MongoClient } = require('mongodb');
 
-const uri = process.env["MONGODB_URI"];
-// Configura opções resilientes para evitar sockets zumbis em ambientes Serverless
-const client = new MongoClient(uri, {
-    maxPoolSize: 5,
-    serverSelectionTimeoutMS: 5000,
-    socketTimeoutMS: 15000
-});
+// Cliente criado sob demanda: se faltar MONGODB_URI, o erro aparece na resposta
+// em vez de derrubar a Function no carregamento
+let client;
+function obterCliente() {
+    if (!client) {
+        const uri = process.env["MONGODB_URI"];
+        if (!uri) throw new Error("Variável MONGODB_URI não configurada.");
+        // Opções resilientes para evitar sockets zumbis em ambientes Serverless
+        client = new MongoClient(uri, {
+            maxPoolSize: 5,
+            serverSelectionTimeoutMS: 5000,
+            socketTimeoutMS: 15000
+        });
+    }
+    return client;
+}
 
 // Agente HTTPS sem Keep-Alive para evitar ECONNRESET de firewalls governamentais (SEFAZ)
 const httpsAgent = new https.Agent({
@@ -24,6 +34,35 @@ function limparTexto(texto) {
         .normalize("NFD")
         .replace(/[\u0300-\u036f]/g, "")
         .trim();
+}
+
+// Converte número no formato brasileiro: "R$ 1.234,56" -> 1234.56
+function parseNumeroBR(valor) {
+    if (!valor) return 0;
+    let s = String(valor).replace(/[^\d,.-]/g, '');
+    if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+    return parseFloat(s) || 0;
+}
+
+// Só permite buscar URLs de órgãos públicos
+function urlPermitida(url) {
+    try {
+        const { protocol, hostname } = new URL(url);
+        return ['http:', 'https:'].includes(protocol) && hostname.endsWith('.gov.br');
+    } catch {
+        return false;
+    }
+}
+
+// Chave de acesso (44 dígitos): identifica a nota, venha ela por URL ou por HTML
+function extrairChave($, url) {
+    const doHtml = $('.chave').first().text().replace(/\D/g, '');
+    if (doHtml.length === 44) return doHtml;
+
+    let urlTexto = String(url || '');
+    try { urlTexto = decodeURIComponent(urlTexto); } catch { /* mantém a original */ }
+    const daUrl = urlTexto.match(/(?:[?&](?:p|chNFe)=)(\d{44})/i);
+    return daUrl ? daUrl[1] : null;
 }
 
 // Função auxiliar com retry automático para baixar o HTML da SEFAZ
@@ -58,37 +97,91 @@ async function baixarHtmlNota(url, tentativas = 3) {
 
 module.exports = async function (context, req) {
     const urlNota = req.body && req.body.url;
+    const htmlManual = req.body && req.body.html; // HTML enviado pelo frontend
     const apelidoManual = req.body && req.body.apelido;
 
-    if (!urlNota) {
-        context.res = { status: 400, body: "URL da nota não fornecida." };
+    if (!urlNota && !htmlManual) {
+        context.res = { status: 400, body: "URL ou HTML da nota não fornecido." };
+        return;
+    }
+    if (htmlManual && typeof htmlManual !== 'string') {
+        context.res = { status: 400, body: "O campo 'html' deve ser um texto." };
+        return;
+    }
+    if (!htmlManual && !urlPermitida(urlNota)) {
+        context.res = { status: 400, body: "URL inválida. Use o link da SEFAZ (.gov.br)." };
         return;
     }
 
     try {
-        // 1. Baixa o HTML da SEFAZ com blindagem contra ECONNRESET
-        const data = await baixarHtmlNota(urlNota);
+        // 1. Usa o HTML manual ou baixa da SEFAZ
+        const data = htmlManual ? htmlManual : await baixarHtmlNota(urlNota);
         const $ = cheerio.load(data);
+        const textoPagina = $('body').text().replace(/\s+/g, ' ');
+
+        // --- PROCESSAMENTO DE ITENS (antes do banco, para barrar página inválida) ---
+        const itens = [];
+        for (const el of $('tr[id^="Item"]').get()) {
+            const linha = $(el);
+            const texto = linha.text().replace(/\s+/g, ' ');
+            const descricaoBruta = linha.find('.txtTit').first().text().split('\n')[0].trim();
+            if (!descricaoBruta) continue;
+
+            itens.push({
+                descricao: limparTexto(descricaoBruta),
+                descricao_original: descricaoBruta,
+                id_interno: (texto.match(/Código:\s*([A-Z0-9]+)/i) || [])[1] || "N/A",
+                quantidade: parseNumeroBR((texto.match(/Qtde\.:\s*([\d,.]+)/i) || [])[1]),
+                unidade: (texto.match(/UN:\s*([A-Z0-9]+)/i) || [])[1] || "UN",
+                preco_unitario: parseNumeroBR((texto.match(/Vl\.\s*Unit\.:\s*([\d,.]+)/i) || [])[1]),
+                preco_total: parseNumeroBR(linha.find('.valor').first().text())
+            });
+        }
+
+        // Captcha, página de erro ou HTML errado: não grava nada
+        if (itens.length === 0) {
+            context.res = {
+                status: 422,
+                body: "Nenhum item encontrado. A página pode ser um captcha, um erro da SEFAZ ou um HTML incompleto."
+            };
+            return;
+        }
 
         // 2. Conecta ao MongoDB
-        await client.connect();
-        const db = client.db('app_compras');
+        const mongo = obterCliente();
+        await mongo.connect();
+        const db = mongo.db('app_compras');
         const colecao = db.collection('historico_precos');
 
-        // --- IDENTIFICAÇÃO DO CNPJ ---
-        const cnpjBruto = $('.text').text().match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
-        const cnpj = cnpjBruto ? cnpjBruto[0] : "00.000.000/0000-00";
+        // Aplica o dicionário de produtos
+        for (const item of itens) {
+            if (item.id_interno === "N/A") continue;
+            const vinculo = await db.collection('dicionario_produtos').findOne({ ids_vinculados: item.id_interno });
+            if (vinculo) item.descricao = vinculo.nome_comum;
+        }
+
+        // --- IDENTIFICAÇÃO DA NOTA E DO CNPJ ---
+        const chave = extrairChave($, urlNota);
+
+        const formatoCnpj = /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/;
+        let cnpj = ($('.text').text().match(formatoCnpj) || textoPagina.match(formatoCnpj) || [])[0];
+        if (!cnpj && chave) {
+            // O CNPJ do emitente ocupa as posições 7 a 20 da chave
+            cnpj = chave.slice(6, 20).replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
+        }
+        cnpj = cnpj || "00.000.000/0000-00";
 
         // --- LÓGICA DE APELIDO INTELIGENTE ---
+        const cnpjValido = cnpj !== "00.000.000/0000-00";
+        // Verifica ANTES de gravar se o estabelecimento já existia
+        const cnpjJaExistia = cnpjValido && !!(await colecao.findOne({ cnpj }, { projection: { _id: 1 } }));
+
         let nomeFinal;
         if (apelidoManual) {
-            nomeFinal = apelidoManual.toUpperCase();
+            nomeFinal = String(apelidoManual).trim().toUpperCase();
         } else {
-            const ultimaNotaComApelido = await colecao.findOne(
-                {
-                    cnpj: cnpj,
-                    estabelecimento: { $not: /LTDA|S\.A|S\/A|DISTRIBUIDORA/i }
-                },
+            const ultimaNotaComApelido = cnpjValido && await colecao.findOne(
+                { cnpj, estabelecimento: { $not: /LTDA|S\.A|S\/A|DISTRIBUIDORA/i } },
                 { sort: { criado_em: -1 } }
             );
 
@@ -101,65 +194,58 @@ module.exports = async function (context, req) {
         }
 
         // --- TRATAMENTO DE DATA ---
-        const infoGeral = $('.txtCenter').text();
-        const dataMatch = infoGeral.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+        const dataMatch = textoPagina.match(/Emissão:\s*(\d{2})\/(\d{2})\/(\d{4})/i)
+            || $('.txtCenter').text().match(/(\d{2})\/(\d{2})\/(\d{4})/);
         let dataCompra = dataMatch ? new Date(`${dataMatch[3]}-${dataMatch[2]}-${dataMatch[1]}T12:00:00Z`) : new Date();
         if (isNaN(dataCompra.getTime()) || dataCompra.getFullYear() === 1970) dataCompra = new Date();
 
-        // --- PROCESSAMENTO DE ITENS ---
-        const itens = [];
-        const linhasItens = $('tr[id^="Item"]').get();
-
-        for (const el of linhasItens) {
-            const linha = $(el);
-            const texto = linha.text().replace(/\s+/g, ' ');
-            const descricaoBruta = linha.find('.txtTit').text().split('\n')[0].trim();
-            const idInterno = (texto.match(/Código:\s*([A-Z0-9]+)/i) || [])[1] || "N/A";
-
-            if (descricaoBruta) {
-                const vinculo = await db.collection('dicionario_produtos').findOne({ ids_vinculados: idInterno });
-                const descricaoFinal = vinculo ? vinculo.nome_comum : limparTexto(descricaoBruta);
-                const vTotalItem = parseFloat(linha.find('.valor').text().replace(',', '.')) || 0;
-
-                itens.push({
-                    descricao: descricaoFinal,
-                    descricao_original: descricaoBruta,
-                    id_interno: idInterno,
-                    quantidade: parseFloat((texto.match(/Qtde\.:\s*([\d,.]+)/i) || [])[1]?.replace(',', '.') || "0"),
-                    unidade: (texto.match(/UN:\s*([A-Z]+)/i) || [])[1] || "UN",
-                    preco_unitario: parseFloat((texto.match(/Vl\.\s*Unit\.:\s*([\d,.]+)/i) || [])[1]?.replace(',', '.') || "0"),
-                    preco_total: vTotalItem
-                });
-            }
-        }
-
-        let valorTotalNota = parseFloat($('.totalNFe').text().replace(',', '.')) ||
-                             parseFloat($('.txtMax').text().replace(',', '.')) || 0;
+        // --- TOTAL ---
+        let valorTotalNota = parseNumeroBR($('.totalNFe').first().text())
+            || parseNumeroBR($('.txtMax').first().text());
         if (valorTotalNota === 0) valorTotalNota = itens.reduce((acc, item) => acc + item.preco_total, 0);
 
         const documento = {
             estabelecimento: nomeFinal,
-            cnpj: cnpj,
+            cnpj,
             data_compra: dataCompra,
             valor_total: parseFloat(valorTotalNota.toFixed(2)),
-            itens: itens,
-            url_original: urlNota,
+            itens,
             atualizado_em: new Date()
         };
+        // Só grava estes campos quando existem, para não apagar os anteriores
+        if (urlNota) documento.url_original = urlNota;
+        if (chave) documento.chave_acesso = chave;
 
-        await colecao.updateOne(
-            { url_original: urlNota },
-            { $set: documento, $setOnInsert: { criado_em: new Date() } },
-            { upsert: true }
-        );
+        // --- CHAVE ANTI-DUPLICIDADE ---
+        // Sem chave de acesso, usa uma "impressão digital" do conteúdo da nota
+        if (!chave) {
+            documento.hash_nota = crypto.createHash('sha256')
+                .update(JSON.stringify([
+                    cnpj,
+                    dataMatch ? dataMatch[0] : null,
+                    documento.valor_total,
+                    itens.map(i => [i.id_interno, i.quantidade, i.preco_total])
+                ]))
+                .digest('hex');
+        }
+
+        const criterios = [chave ? { chave_acesso: chave } : { hash_nota: documento.hash_nota }];
+        if (urlNota) criterios.push({ url_original: urlNota }); // encontra notas já salvas pelo código antigo
+
+        const existente = await colecao.findOne({ $or: criterios }, { projection: { _id: 1 } });
+        if (existente) {
+            await colecao.updateOne({ _id: existente._id }, { $set: documento });
+        } else {
+            await colecao.insertOne({ ...documento, criado_em: new Date() });
+        }
 
         context.res = {
             status: 200,
             body: {
                 message: "Nota processada!",
-                jaConhecido: !!apelidoManual || (await colecao.countDocuments({ cnpj: cnpj })) > 0,
+                jaConhecido: !!apelidoManual || cnpjJaExistia,
                 estabelecimento: nomeFinal,
-                cnpj: cnpj,
+                cnpj,
                 dados: documento
             }
         };
